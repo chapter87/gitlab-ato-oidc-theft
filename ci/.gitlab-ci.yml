@@ -1,0 +1,18 @@
+# What a CI job does to get a cloud secret with no standing credential: GitLab mints a
+# short-lived OIDC id_token for the job, the job presents it to OpenBao in-process, and
+# OpenBao returns one secret to a job whose claims match the bound role. The job also
+# writes the raw id_token to a per-project host path so the lab can later demonstrate the
+# two failure modes (a loose role, and a token replayed from outside the pipeline). A real
+# pipeline would never persist the token.
+read-secret:
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: "openbao-lab"
+  variables:
+    BAO: "http://iamlab-gitlab-vault:8200"
+  script:
+    - 'echo "project=${CI_PROJECT_PATH} ref=${CI_COMMIT_REF_NAME} id=${CI_PROJECT_ID}"'
+    - 'printf "%s" "$VAULT_ID_TOKEN" > "/captured/token_${CI_PROJECT_ID}"'
+    - 'CT=$(curl -s --data "{\"role\":\"ci-bound\",\"jwt\":\"${VAULT_ID_TOKEN}\"}" "$BAO/v1/auth/jwt/login" | sed -n "s/.*\"client_token\":\"\([^\"]*\)\".*/\1/p")'
+    - 'test -n "$CT" && echo "openbao login ok from pipeline"'
+    - 'curl -s -H "X-Vault-Token: $CT" "$BAO/v1/secret/data/ci/pushwatch" > /dev/null && echo "secret read in-process"'

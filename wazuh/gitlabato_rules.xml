@@ -1,0 +1,172 @@
+<!--
+  GitLab pre-auth account takeover (CVE-2023-7028) + CI OIDC token theft — detection rules.
+
+  Deploy on the Wazuh manager as etc/rules/zz_gitlabato_rules.xml. The "zz" prefix is
+  load-bearing: the shared key=value base decoder (program_name nhilab) and its level-0
+  base rule 100650 — the same pair the push-fatigue and mcp-gate builds use — must already
+  be loaded when these parse. This build adds no decoder; it reuses that one.
+
+  IDs 100800 and 100801 are taken by the manager's local_rules.xml, so this block skips
+  them and uses 100790-100799, 100802-100807 and 100810.
+
+  Events arrive as syslog/UDP, shipped by watch.py in the shared five-field shape
+      src=gitlabato event=<event> path=<subject> remote=<address> from=<k=v;k=v;...>
+  `path` is the subject (a user, a project, or a secret path). `remote` is the client
+  address (or "-"/"multiple"). `from` packs the event's structured detail with no spaces.
+  The correlator does the counting and the cross-source joins; a SIEM rate rule cannot tell
+  a bound role from a loose one, a replayed token from a live pipeline, nor follow a reset
+  into a secret read.
+
+  Chain: 100650 (decoder base) -> 100790 (any gitlabato event) -> the rules below.
+-->
+<group name="gitlabato,gitlab,oidc,iam_lab,">
+
+  <rule id="100790" level="3">
+    <if_sid>100650</if_sid>
+    <field name="nhi_src">^gitlabato$</field>
+    <description>GitLab/OIDC lab: $(nhi_event) $(nhi_path)</description>
+  </rule>
+
+  <!-- A single ordinary password-reset request: the positive control. -->
+  <rule id="100791" level="3">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^reset-request$</field>
+    <description>GitLab: password reset requested for $(nhi_path) ($(nhi_from))</description>
+    <group>gitlab_reset,</group>
+  </rule>
+
+  <!-- CVE-2023-7028. The reset request carried more than one recipient, so the victim's
+       reset link was also delivered to an address the requester supplied. There is no
+       legitimate reason for a self-service reset to name a second mailbox. -->
+  <rule id="100792" level="12">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^reset-multi$</field>
+    <description>GitLab ACCOUNT TAKEOVER attempt (CVE-2023-7028): reset link for $(nhi_path) delivered to a second address - $(nhi_from)</description>
+    <mitre><id>T1098</id><id>T1556</id></mitre>
+    <group>gitlab_reset,account_takeover,</group>
+  </rule>
+
+  <!-- The admin account's own email was changed: on a taken-over account this locks the
+       owner out of future resets. -->
+  <rule id="100793" level="10">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^admin-email-change$</field>
+    <description>GitLab: ADMIN account $(nhi_path) email changed ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1098</id></mitre>
+    <group>account_takeover,</group>
+  </rule>
+
+  <!-- An admin signed in. Routine on its own; the middle of the chain (see 100807). -->
+  <rule id="100794" level="5">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^admin-signin$</field>
+    <description>GitLab: admin sign-in as $(nhi_path) from $(srcip) ($(nhi_from))</description>
+    <group>authentication_success,</group>
+  </rule>
+
+  <!-- An admin signed in while a reset-multi takeover of an admin was seen in the last ten
+       minutes: the sign-in is the attacker arriving, not a routine login. -->
+  <rule id="100807" level="13" timeframe="600">
+    <if_sid>100794</if_sid>
+    <if_matched_sid>100792</if_matched_sid>
+    <description>GitLab ACCOUNT TAKEOVER confirmed: admin sign-in ($(nhi_path)) during an active CVE-2023-7028 reset-multi window</description>
+    <mitre><id>T1098</id><id>T1078</id></mitre>
+    <group>account_takeover,authentication_success,correlation,</group>
+  </rule>
+
+  <!-- A CI job minted an OIDC id_token. Baseline for the OIDC half. -->
+  <rule id="100795" level="3">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^ci-token-issued$</field>
+    <description>GitLab CI: id_token issued to pipeline of $(nhi_path) ($(nhi_from))</description>
+    <group>ci_oidc,</group>
+  </rule>
+
+  <!-- OpenBao accepted a CI id_token for the correctly bound role: normal federation. -->
+  <rule id="100796" level="3">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^oidc-login$</field>
+    <field name="nhi_from">result=ok</field>
+    <description>OpenBao: CI OIDC login ok for $(nhi_path) ($(nhi_from)) from $(srcip)</description>
+    <group>ci_oidc,authentication_success,</group>
+  </rule>
+
+  <!-- OpenBao refused a CI id_token (claims did not match a bound role). -->
+  <rule id="100797" level="6">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^oidc-login$</field>
+    <field name="nhi_from">result=denied</field>
+    <description>OpenBao: CI OIDC login REFUSED for $(nhi_path) ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1550</id></mitre>
+    <group>ci_oidc,authentication_failed,</group>
+  </rule>
+
+  <!-- The misbinding being exploited: a token from one project accepted by a role bound
+       only on the issuer, reading a secret meant for a different project (G7). -->
+  <rule id="100798" level="12">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^oidc-crossproject$</field>
+    <description>OpenBao: CI token from $(nhi_path) accepted by an ISSUER-ONLY role ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1550</id><id>T1552</id></mitre>
+    <group>ci_oidc,privilege_escalation,</group>
+  </rule>
+
+  <!-- A CI id_token presented outside its pipeline: reused, or from a non-runner source.
+       Bearer JWTs are replayable until they expire (G8). -->
+  <rule id="100799" level="12">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^oidc-replay$</field>
+    <description>OpenBao: CI id_token REPLAYED for $(nhi_path) ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1550</id></mitre>
+    <group>ci_oidc,credential_access,</group>
+  </rule>
+
+  <!-- The secret was read through a CI role. Mid-value alone; the end of the chain. -->
+  <rule id="100802" level="6">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^secret-read$</field>
+    <description>OpenBao: secret $(nhi_path) read via CI role ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1552</id></mitre>
+    <group>ci_oidc,credential_access,</group>
+  </rule>
+
+  <!-- Note: a forged or wrong-claims token is refused and surfaces as 100797 above. OpenBao
+       HMACs the validation-error text in its audit log, so the audit alone cannot separate a
+       bad signature from a wrong-claims refusal; both are one "login refused". -->
+
+  <!-- Liveness. Kept at level 0 so it never alerts but can be searched. -->
+  <rule id="100804" level="0">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^heartbeat$</field>
+    <description>GitLab/OIDC lab: forwarder heartbeat $(nhi_from)</description>
+  </rule>
+
+  <!-- The forwarder noticed a source feed stopped. -->
+  <rule id="100805" level="10">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^feed-gap$</field>
+    <description>GitLab/OIDC lab: feed gap - a source stopped being read ($(nhi_from))</description>
+    <group>feed_health,</group>
+  </rule>
+
+  <!-- The OpenBao audit log shrank: evidence being destroyed. -->
+  <rule id="100806" level="12">
+    <if_sid>100790</if_sid>
+    <field name="nhi_event">^tamper$</field>
+    <description>GitLab/OIDC lab: audit log TAMPER detected ($(nhi_from))</description>
+    <mitre><id>T1070</id></mitre>
+    <group>feed_health,defense_evasion,</group>
+  </rule>
+
+  <!-- The chain. A secret read through a CI role while a reset-multi takeover of an admin
+       was seen within the last ten minutes: the takeover and the cloud-token theft are the
+       same incident. -->
+  <rule id="100810" level="14" timeframe="600">
+    <if_sid>100802</if_sid>
+    <if_matched_sid>100792</if_matched_sid>
+    <description>GitLab -> cloud: a CI secret was read during an active account takeover (CVE-2023-7028 reset-multi within 10 min) - $(nhi_path)</description>
+    <mitre><id>T1098</id><id>T1552</id><id>T1550</id></mitre>
+    <group>account_takeover,ci_oidc,correlation,</group>
+  </rule>
+
+</group>

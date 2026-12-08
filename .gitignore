@@ -1,0 +1,6 @@
+# secrets and runtime state never ship
+.env
+.forwarder.env
+state/
+*.log
+__pycache__/
